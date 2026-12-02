@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import type { DaemonStatus, DriverApi, Permissions, ToolSchema } from "./driver.ts";
+import { DriverStartTimeoutError, type DaemonStatus, type DriverApi, type MacPermission, type Permissions, type ToolSchema } from "./driver.ts";
 import { DesktopLease, type Lease } from "./lease.ts";
 import type { DriverSource } from "./bundled.ts";
 import { INSTALL_COMMAND } from "./constants.ts";
@@ -34,6 +34,7 @@ export interface Status {
   state: State;
   label: string;
   binary: string | null;
+  macAppPath?: string | null;
   version: string | null;
   daemon: DaemonStatus;
   permissions: Permissions;
@@ -42,6 +43,7 @@ export interface Status {
   lease: Lease | null;
   warnings: string[];
   checkedAt: number;
+  setupLaunchTimedOut?: boolean;
 }
 
 export type Outcome = "ok" | "refused" | "error" | "busy" | "denied" | "released";
@@ -150,7 +152,7 @@ export function fitResult(input: Record<string, unknown>, maxChars = MAX_RESULT_
 
 function deriveState(status: Omit<Status, "state" | "label">): { state: State; label: string } {
   if (!status.binary) return { state: "not-installed", label: "Not installed" };
-  if (!status.daemon.running) return { state: "stopped", label: "Stopped" };
+  if (!status.daemon.running) return { state: "stopped", label: status.setupLaunchTimedOut ? "Driver start unconfirmed" : "Stopped" };
   if (status.platform !== "win32" && (status.permissions.accessibility !== true || status.permissions.screenRecording !== true)) {
     return { state: "permissions-needed", label: "Needs permissions" };
   }
@@ -184,6 +186,7 @@ export class Controller {
   private version: { binary: string; value: string | null } | null = null;
   private toolsFailedAt: number | null = null;
   private starting: Promise<void> | null = null;
+  private timedOutBinary: string | null = null;
   private cursors = new Map<string, { signature: string; target?: string; warning?: string }>();
   private shotSeq = 0;
   private readonly now: () => number;
@@ -205,6 +208,9 @@ export class Controller {
     const binary = driver.binary();
     if (binary && this.version?.binary !== binary) this.version = { binary, value: await driver.version() };
     const daemon: DaemonStatus = binary ? await driver.daemon() : { running: false, pid: null, permissionMode: null };
+    const platform = this.deps.platform ?? process.platform;
+    if (daemon.running || binary !== this.timedOutBinary) this.timedOutBinary = null;
+    const setupLaunchTimedOut = this.timedOutBinary !== null;
     const permissions: Permissions = daemon.running
       ? await driver.permissions()
       : { accessibility: null, screenRecording: null };
@@ -212,14 +218,18 @@ export class Controller {
     const telemetry = binary ? await driver.telemetry() : null;
     const settings = this.deps.settings();
     const warnings: string[] = [];
+    if (setupLaunchTimedOut) {
+      warnings.push("Zana could not confirm that CuaDriver started. Finish any macOS permission prompts, then check again.");
+    }
     const mode = modeProblem(daemon, settings);
     if (mode) warnings.push(`${mode} Agent calls are refused until then.`);
     if (settings.permissionMode === "bounded" && !settings.capabilityManifest) {
       warnings.push("Bounded mode needs a capability manifest path in the plugin settings.");
     }
     const base = {
-      platform: this.deps.platform ?? process.platform,
+      platform,
       binary,
+      macAppPath: platform === "darwin" && binary ? driver.macAppPath(binary) : null,
       version: binary ? (this.version?.value ?? null) : null,
       daemon,
       permissions,
@@ -228,6 +238,7 @@ export class Controller {
       lease: this.lease.current(),
       warnings,
       checkedAt: this.now(),
+      setupLaunchTimedOut,
     };
     const next: Status = { ...deriveState(base), ...base };
     const changed = !this.status || JSON.stringify({ ...this.status, checkedAt: 0 }) !== JSON.stringify({ ...next, checkedAt: 0 });
@@ -424,7 +435,7 @@ export class Controller {
 
     if (!/^[a-z][a-z0-9_]*$/.test(tool)) return refuse("invalid_tool", "tool must be a Cua Driver tool name such as list_apps.");
     if (!this.deps.driver.binary()) {
-      return refuse("driver_not_installed", "The selected Cua Driver is unavailable. Open Plugins → Computer Use → Configuration to set up the included driver or choose an existing installation.");
+      return refuse("driver_not_installed", "The selected Cua Driver is unavailable. Open Plugin settings for Computer Use to set up the included driver or choose an existing installation.");
     }
     const daemon = await this.ensureDaemon();
     if (!daemon.ok) return refuse(daemon.code, daemon.message);
@@ -571,24 +582,51 @@ export class Controller {
 
   async start() {
     await this.startDaemon();
+    this.timedOutBinary = null;
     return this.refreshStatus();
+  }
+
+  async startForSetup(): Promise<Status> {
+    const current = await this.refreshStatus();
+    if (current.daemon.running || this.lease.current()) return current;
+    if (!current.binary) throw new Error("The selected Cua Driver is unavailable. Choose a valid driver in Configuration.");
+    this.timedOutBinary = null;
+    try {
+      return await this.start();
+    } catch (error) {
+      if (!(error instanceof DriverStartTimeoutError) || current.platform !== "darwin") throw error;
+      this.timedOutBinary = current.binary;
+      return this.refreshStatus();
+    }
   }
 
   async stop() {
     await this.releaseLease("Daemon stopped");
     await this.deps.driver.stop();
+    this.timedOutBinary = null;
     return this.refreshStatus();
   }
 
   async restart() {
     await this.releaseLease("Daemon restarted");
     await this.deps.driver.stop();
+    this.timedOutBinary = null;
     return this.start();
   }
 
   async grant() {
     const output = await this.deps.driver.grant();
     return { output, status: await this.refreshStatus() };
+  }
+
+  async openPermission(permission: MacPermission) {
+    const { driver } = this.deps;
+    const binary = driver.binary();
+    if (!binary) throw new Error("Set up Cua Driver before opening its privacy settings.");
+    await driver.openPermission(permission);
+    const label = permission === "accessibility" ? "Accessibility" : "Screen & System Audio Recording";
+    const app = driver.macAppPath(binary) ?? "the selected CuaDriver app";
+    return { output: `Enable ${label} for ${app} in System Settings.`, status: await this.refreshStatus() };
   }
 
   async setTelemetry(enabled: boolean) {

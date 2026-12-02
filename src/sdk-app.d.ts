@@ -5,4 +5,8 @@ declare module "@zana-ai/zcc-plugin-sdk/app" {
     call(method: string, args?: unknown): Promise<unknown>;
   };
   export function useRealtime(event: string, listener: (payload: unknown) => void): void;
+  export function useZccNavigate(): {
+    toCompose(options?: { initialPrompt?: string; focusPrompt?: boolean }): void;
+    openPanelAgent?(options: { draft: { prompt: string }; title?: string }): boolean;
+  };
 }

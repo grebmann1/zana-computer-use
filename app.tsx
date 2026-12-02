@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState, type CSSProperties, type ReactNode } from "react";
-import { definePluginApp, useRealtime, useRpc } from "@zana-ai/zcc-plugin-sdk/app";
+import { useCallback, useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { definePluginApp, useRealtime, useRpc, useZccNavigate } from "@zana-ai/zcc-plugin-sdk/app";
 import type { Activity, ApprovalRequest, Settings, Status } from "./src/controller.ts";
 import { INSTALL_COMMAND, WINDOWS_INSTALL_COMMAND } from "./src/constants.ts";
 import type { SetupInfo } from "./src/bundled.ts";
@@ -31,40 +31,51 @@ function useOverview() {
   const rpc = useRpc();
   const [data, setData] = useState<Overview | null>(null);
   const [error, setError] = useState("");
-  const load = useCallback(() => {
-    rpc
-      .call("status")
-      .then((value) => {
-        setData(value as Overview);
-        setError("");
-      })
-      .catch((err: Error) => setError(err.message));
+  const request = useRef(0);
+  const load = useCallback(async () => {
+    const id = ++request.current;
+    try {
+      const value = await rpc.call("status");
+      if (id !== request.current) return;
+      setData(value as Overview);
+      setError("");
+    } catch (err) {
+      if (id === request.current) setError(err instanceof Error ? err.message : String(err));
+    }
   }, [rpc]);
-  useEffect(load, [load]);
+  useEffect(() => { void load(); }, [load]);
   useRealtime("cua.status", load);
   useRealtime("cua.activity", load);
   return { data, error, reload: load, rpc };
 }
 
-function useAction(rpc: ReturnType<typeof useRpc>, after: () => void) {
+function useAction(rpc: ReturnType<typeof useRpc>, after: () => Promise<void>) {
+  const inFlight = useRef(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState("");
-  const run = (method: string, args?: unknown) => {
+  const [error, setError] = useState("");
+  const run = async (method: string, args?: unknown) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
     setBusy(method);
     setMessage("");
-    rpc
-      .call(method, args)
-      .then((result) => {
-        const output = (result as { output?: string } | null)?.output;
-        if (output) setMessage(output);
-      })
-      .catch((err: Error) => setMessage(err.message))
-      .finally(() => {
-        setBusy(null);
-        after();
-      });
+    setError("");
+    try {
+      const result = await rpc.call(method, args) as (Partial<Status> & { output?: string }) | null;
+      if (method === "openPermission") setMessage("System Settings opened.");
+      else if (result?.output) setMessage(result.output);
+      else if (method === "checkPermissions" && result?.state === "permissions-needed" && !result.setupLaunchTimedOut) {
+        setMessage("Computer Use is still waiting for both permissions.");
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      await after();
+      inFlight.current = false;
+      setBusy(null);
+    }
   };
-  return { busy, message, run };
+  return { busy, message, error, run };
 }
 
 function ActivityList({ rows, showThread }: { rows: Activity[]; showThread: boolean }) {
@@ -109,234 +120,397 @@ function Permission({
 }
 
 const setupStyles = `
-  .cua-setup { padding: 20px; border: 1px solid var(--border, #dce1e8); border-radius: 12px; color: var(--text-primary); }
-  .cua-setup h2 { margin: 0; font-size: 15px; font-weight: 650; letter-spacing: -.15px; }
-  .cua-setup p { margin: 0; font-size: 12px; line-height: 1.6; color: var(--text-muted); }
-  .cua-setup-header { display: grid; gap: 5px; }
-  .cua-setup-platform { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 16px 0 20px; }
-  .cua-setup-tabs { display: inline-flex; gap: 3px; padding: 3px; border-radius: 8px; background: var(--bg-input, rgba(127,127,127,.08)); border: 1px solid var(--border, #dce1e8); }
-  .cua-setup-tabs button { appearance: none; border: 1px solid transparent; background: transparent; border-radius: 5px; padding: 5px 12px; font: inherit; font-size: 12px; color: var(--text-muted); cursor: pointer; }
-  .cua-setup-tabs button[aria-pressed="true"] { color: var(--text-primary); background: var(--bg-panel, var(--bg-base, white)); border-color: var(--border, #dce1e8); box-shadow: 0 1px 2px rgba(0,0,0,.04); }
-  .cua-setup-tabs button:hover { color: var(--text-primary); }
-  .cua-setup-tabs button:focus-visible { outline: 2px solid var(--accent-blue, #2563eb); outline-offset: 2px; }
-  .cua-setup-host { font-size: 11px; color: var(--text-muted); }
-  .cua-setup-steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 20px; }
-  .cua-setup-step { display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 12px; }
-  .cua-setup-number { display: flex; align-items: center; justify-content: center; width: 24px; height: 24px; border-radius: 50%; color: var(--accent-blue, #2563eb); background: color-mix(in srgb, var(--accent-blue, #2563eb) 10%, transparent); font-size: 11px; font-weight: 650; }
-  .cua-setup-step-body { display: grid; gap: 7px; min-width: 0; padding-top: 3px; }
-  .cua-setup h3 { margin: 0; font-size: 12px; font-weight: 650; line-height: 18px; }
-  .cua-setup-included { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 2px 0; }
-  .cua-setup-ready { display: inline-flex; align-items: center; gap: 7px; padding: 5px 9px; border-radius: 6px; background: color-mix(in srgb, var(--accent-green, #168348) 8%, transparent); font-size: 12px; }
-  .cua-setup-version { color: var(--text-muted); font-size: 11px; }
-  .cua-setup-path { display: grid; gap: 4px; padding: 9px 11px; border-radius: 6px; background: var(--bg-input, rgba(127,127,127,.06)); }
-  .cua-setup-path span { font-size: 11px; color: var(--text-muted); }
-  .cua-setup code { font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; user-select: text; }
-  .cua-setup details { font-size: 11px; color: var(--text-muted); }
-  .cua-setup summary { cursor: pointer; width: fit-content; }
-  .cua-setup details[open] summary { margin-bottom: 7px; }
-  .cua-setup details p { margin-bottom: 4px; }
-  .cua-setup-permissions { display: flex; flex-wrap: wrap; gap: 6px; }
-  .cua-setup-permissions span { font-size: 11px; padding: 3px 7px; border: 1px solid var(--border, #dce1e8); border-radius: 5px; }
-  .cua-setup-footer { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 20px; padding-top: 13px; border-top: 1px solid var(--border, #dce1e8); font-size: 11px; }
-  .cua-setup-footer a { color: var(--accent-blue, #2563eb); text-decoration: none; }
-  .cua-setup-footer a:hover { text-decoration: underline; }
-  @media (max-width: 500px) { .cua-setup { padding: 16px; } .cua-setup-step { gap: 9px; } }
+  .cua-setup { display: grid; gap: 10px; padding: 20px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-panel); }
+  .cua-setup h2 { margin: 0; font-size: 16px; font-weight: 650; }
+  .cua-setup h2:focus { outline: none; }
+  .cua-setup p { margin: 0; color: var(--text-muted); line-height: 1.55; }
+  .cua-setup p[role="alert"] { color: var(--danger, #b42318); }
+  .cua-setup-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  .cua-permission-list { display: grid; border: 1px solid var(--border); border-radius: 8px; }
+  .cua-permission-row { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 14px; padding: 10px 12px; }
+  .cua-permission-row + .cua-permission-row { border-top: 1px solid var(--border); }
+  .cua-permission-row strong { display: block; font-size: 13px; }
+  .cua-setup-path { display: block; margin-top: 4px; font-size: 11px; color: var(--text-muted); overflow-wrap: anywhere; user-select: text; }
+  .cua-test-prompt { width: 100%; min-width: 0; min-height: 62px; box-sizing: border-box; padding: 10px 12px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg-input); color: var(--text-primary); font: inherit; line-height: 1.5; resize: vertical; }
+  .cua-driver-details { padding: 12px 14px; border: 1px solid var(--border); border-radius: 9px; }
+  .cua-driver-details > summary { width: fit-content; cursor: pointer; font-weight: 650; }
+  .cua-driver-details-content { display: grid; gap: 12px; margin-top: 12px; }
+  .cua-driver-details code { font-size: 11px; overflow-wrap: anywhere; user-select: text; }
+  .cua-driver-overview { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px 16px; }
+  .cua-driver-selection { display: grid; flex: 1 1 200px; gap: 4px; min-width: 0; }
+  .cua-troubleshooting { padding-top: 10px; border-top: 1px solid var(--border); }
+  .cua-troubleshooting > summary { width: fit-content; cursor: pointer; }
+  .cua-setup-footer { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 12px; }
+  .cua-setup-footer a { color: var(--accent-blue, #2563eb); }
+  @media (max-width: 500px) { .cua-setup { padding: 14px; } }
 `;
 
-function SetupStep({ number, title, children }: { number: number; title: string; children: ReactNode }) {
-  return <li className="cua-setup-step">
-    <span className="cua-setup-number" aria-hidden="true">{number}</span>
-    <div className="cua-setup-step-body"><h3>{title}</h3>{children}</div>
-  </li>;
+const TEST_PROMPT = "Use Zana’s Computer Use plugin (cua_driver) to open Calculator. Start a new calculation, enter 47 × 23 using Calculator’s controls, and press Equals. Read the result from the Calculator window and tell me what it displays.";
+const MAC_PERMISSIONS = { accessibility: "Accessibility", screenRecording: "Screen & System Audio Recording" } as const;
+const MAC_PERMISSION_KEYS = Object.keys(MAC_PERMISSIONS) as Array<keyof typeof MAC_PERMISSIONS>;
+
+function TestPrompt() {
+  const navigate = useZccNavigate();
+  const prompt = useRef<HTMLTextAreaElement>(null);
+  const [clipboard, setClipboard] = useState<"copied" | "manual" | null>(null);
+  const selectPrompt = useCallback(() => {
+    prompt.current?.focus();
+    prompt.current?.select();
+  }, []);
+
+  useEffect(() => {
+    if (clipboard === "manual") selectPrompt();
+  }, [clipboard, selectPrompt]);
+
+  const openTestChat = () => {
+    if (navigate.openPanelAgent?.({ draft: { prompt: TEST_PROMPT }, title: "Computer Use test" })) return;
+    navigate.toCompose({ initialPrompt: TEST_PROMPT, focusPrompt: true });
+  };
+
+  const copy = async () => {
+    try {
+      if (!navigator.clipboard) throw new Error("Clipboard unavailable");
+      await navigator.clipboard.writeText(TEST_PROMPT);
+      setClipboard("copied");
+    } catch {
+      setClipboard("manual");
+      selectPrompt();
+    }
+  };
+
+  return <>
+    <p>Send the test prompt to have your agent open Calculator, run a calculation, and read the result.</p>
+    <div className="cua-setup-actions">
+      <button type="button" className="btn primary" onClick={openTestChat}>Try in a chat</button>
+      <button type="button" className="btn" onClick={() => void copy()}>Copy prompt</button>
+    </div>
+    {clipboard === "manual" ? <textarea className="cua-test-prompt" aria-label="Test prompt" ref={prompt} value={TEST_PROMPT} readOnly rows={2} /> : null}
+    {clipboard ? <p role="status">{clipboard === "copied" ? "Test prompt copied." : "The prompt is selected. Copy it using your keyboard."}</p> : null}
+  </>;
 }
 
-function SetupGuide({ setup, status, busy, prepare }: {
-  setup?: SetupInfo; status: Status; busy: boolean; prepare: () => void;
+function MacPermissions({
+  status,
+  action,
+  proceed,
+}: {
+  status: Status;
+  action: ReturnType<typeof useAction>;
+  proceed: (method: "setup" | "checkPermissions") => void;
 }) {
-  const [platform, setPlatform] = useState(setup?.platform === "win32" || status.platform === "win32" ? "win32" : "darwin");
-  const thisPlatform = setup?.platform ?? status.platform ?? "darwin";
-  const windows = platform === "win32";
-  const appPath = status.binary?.match(/^(.*\.app)\/Contents\/MacOS\//)?.[1];
-  return (
-    <section className="cua-setup" aria-label="Computer Use setup guide">
-      <style>{setupStyles}</style>
-      <header className="cua-setup-header">
-        <h2>Set up Computer Use</h2>
-        <p>Connect Cua Driver to the computer running Zana in three steps.</p>
-      </header>
-      <div className="cua-setup-platform">
-        <div className="cua-setup-tabs" role="group" aria-label="Platform guide">
-          <button type="button" aria-label="macOS guide" aria-pressed={!windows} onClick={() => setPlatform("darwin")}>macOS</button>
-          <button type="button" aria-label="Windows guide" aria-pressed={windows} onClick={() => setPlatform("win32")}>Windows</button>
+  const path = status.macAppPath ?? status.binary?.match(/^(.*\.app)\/Contents\/MacOS\//)?.[1];
+
+  return <>
+    <p>{status.setupLaunchTimedOut
+      ? "Use the links below if macOS asks you to grant access."
+      : "In System Settings, allow CuaDriver to control apps and read their windows."}</p>
+    <div className="cua-permission-list" role="group" aria-label="macOS permissions">
+      {MAC_PERMISSION_KEYS.map((permission) => {
+        const value = status.permissions[permission];
+        const label = MAC_PERMISSIONS[permission];
+        return <div className="cua-permission-row" key={permission}>
+          <div>
+            <strong>{label}</strong>
+            <span style={{ ...muted, color: value === true ? STATE_COLORS.ready : undefined }}>
+              {value === true ? "Granted" : value === false ? "Required" : "Check required"}
+            </span>
+          </div>
+          {value !== true ? (
+            <button
+              type="button"
+              className="btn"
+              aria-label={"Open " + label + " in System Settings"}
+              disabled={action.busy !== null}
+              onClick={() => void action.run("openPermission", { permission })}
+            >
+              Open System Settings
+            </button>
+          ) : null}
+        </div>;
+      })}
+    </div>
+    {path ? <p>If CuaDriver is missing, add this app in System Settings.<code className="cua-setup-path">{path}</code></p> : null}
+    <div className="cua-setup-actions">
+      <button type="button" className="btn primary" disabled={action.busy !== null} onClick={() => proceed("checkPermissions")}>
+        {action.busy === "checkPermissions" ? "Checking permissions…" : "Check permissions"}
+      </button>
+      {status.setupLaunchTimedOut ? (
+        <button type="button" className="btn" disabled={action.busy !== null} onClick={() => proceed("setup")}>
+          {action.busy === "setup" ? "Starting driver…" : "Retry starting driver"}
+        </button>
+      ) : null}
+    </div>
+    {status.setupLaunchTimedOut ? <p>Retry the start if CuaDriver has closed.</p> : null}
+  </>;
+}
+
+function guidedStep({ status, settings, setup }: Overview) {
+  const platform = status.platform ?? setup?.platform ?? "darwin";
+  if (platform !== "darwin" && platform !== "win32") return "unsupported";
+  if (settings.permissionMode === "bounded" && !settings.capabilityManifest) return "manifest";
+  if (status.lease || status.state === "busy") return "busy";
+  if (status.daemon.running && status.daemon.permissionMode && status.daemon.permissionMode !== settings.permissionMode) return "mode";
+  if (status.screenLocked || status.state === "locked") return "locked";
+  if (platform === "darwin" && status.setupLaunchTimedOut) return "startup";
+  if (platform === "darwin" && status.state === "permissions-needed") return "permissions";
+  if (status.state === "ready") return "try";
+  const source = settings.driverSource ?? setup?.source ?? "automatic";
+  const explicitPath = source === "custom" || (source === "automatic" && Boolean(settings.binaryPath?.trim()));
+  if (!status.binary && explicitPath) return "custom";
+  if (!status.binary && setup?.includedAvailable === false) return "unavailable";
+  return "connect";
+}
+
+const SETUP_TITLES: Record<ReturnType<typeof guidedStep>, string> = {
+  unsupported: "Computer Use requires macOS or Windows",
+  manifest: "Choose a capability manifest",
+  busy: "The desktop is in use",
+  mode: "Apply your driver settings",
+  locked: "Unlock this desktop",
+  startup: "Finish starting CuaDriver",
+  permissions: "Grant macOS permissions",
+  try: "Test with Calculator",
+  custom: "Check your driver path",
+  unavailable: "Choose an existing driver",
+  connect: "Connect this desktop",
+};
+
+function GuidedSetup({ data, action }: { data: Overview; action: ReturnType<typeof useAction> }) {
+  const { status, setup, settings } = data;
+  const step = guidedStep(data);
+  const windows = (status.platform ?? setup?.platform) === "win32";
+  const titleId = useId();
+  const heading = useRef<HTMLHeadingElement>(null);
+  const focusAfterAction = useRef<typeof step | null>(null);
+
+  useEffect(() => {
+    if (focusAfterAction.current === null) return;
+    if (focusAfterAction.current !== step) {
+      const active = document.activeElement;
+      if (active === document.body || (active && heading.current?.parentElement?.contains(active))) {
+        heading.current?.focus();
+      }
+      focusAfterAction.current = null;
+    } else if (action.busy === null) {
+      focusAfterAction.current = null;
+    }
+  }, [step, action.busy]);
+
+  const proceed = (method: "setup" | "checkPermissions") => {
+    focusAfterAction.current = step;
+    void action.run(method);
+  };
+
+  let content: ReactNode;
+  switch (step) {
+    case "unsupported":
+      content = <p>Open the plugin on a supported desktop to set up Computer Use.</p>;
+      break;
+    case "manifest":
+      content = <p>In Configuration, provide a capability manifest for bounded mode.</p>;
+      break;
+    case "busy":
+      content = <p>{status.label}. Try Computer Use when that thread releases the desktop.</p>;
+      break;
+    case "mode":
+      content = <p>Restart the driver from Driver details to apply the selected permission mode.</p>;
+      break;
+    case "locked":
+      content = <p>Sign in and unlock the screen to use Computer Use.</p>;
+      break;
+    case "startup":
+    case "permissions":
+      content = <MacPermissions status={status} action={action} proceed={proceed} />;
+      break;
+    case "try":
+      content = <TestPrompt />;
+      break;
+    case "custom":
+      content = <p>In Configuration, set the driver path to an existing {windows ? "cua-driver.exe" : "CuaDriver.app"}.
+        {settings.binaryPath ? <code className="cua-setup-path">{settings.binaryPath}</code> : null}
+      </p>;
+      break;
+    case "unavailable":
+      content = <p>The included driver is unavailable for this computer. Choose an existing driver in Configuration.</p>;
+      break;
+    case "connect":
+      content = <>
+        <p>{status.binary
+          ? "Zana will start the selected driver on this computer."
+          : "Zana will prepare and start the included driver on this computer."}</p>
+        <div className="cua-setup-actions">
+          <button type="button" className="btn primary" disabled={action.busy !== null} onClick={() => proceed("setup")}>
+            {action.busy === "setup" ? "Setting up…" : "Set up Computer Use"}
+          </button>
         </div>
-        <span className="cua-setup-host">This computer: {thisPlatform === "darwin" ? "macOS" : thisPlatform === "win32" ? "Windows" : thisPlatform}</span>
-      </div>
-      <ol className="cua-setup-steps" role="list">
-        <SetupStep number={1} title="Choose your driver">
-          <p>Choose <b>Included with plugin</b> in the settings above, or <b>Custom path</b> for your installed {windows ? "cua-driver.exe" : "CuaDriver.app"}. <b>Automatic</b> prefers an existing installation.</p>
-          {setup ? <>
-            <div className="cua-setup-included">
-              {setup.includedReady ? (
-                <span className="cua-setup-ready" role="status"><Dot color={STATE_COLORS.ready} />Included driver ready <span className="cua-setup-version">v{setup.includedVersion}</span></span>
-              ) : (
-                <button type="button" className="btn" disabled={busy || !setup.includedAvailable} onClick={prepare}>
-                  {busy ? "Setting up…" : `Set up included Cua Driver ${setup.includedVersion}`}
-                </button>
-              )}
-              <p>{setup.includedReady ? (setup.source === "included" ? "Ready to use on this computer." : "Select Included with plugin above to use it.") : "Set up a local copy without replacing your installation."}</p>
-            </div>
-            {!setup.includedAvailable ? <p role="alert">No included release is available for this platform. Choose an existing installation or use the installer below.</p> : null}
-          </> : null}
-          <div className="cua-setup-path"><span>Current driver</span><code>{status.binary ?? "No driver selected"}</code></div>
-          <details>
-            <summary>Install Cua Driver yourself</summary>
-            <p>Run in {windows ? "PowerShell" : "Terminal"}, then select the installation above:</p>
-            <code>{windows ? WINDOWS_INSTALL_COMMAND : INSTALL_COMMAND}</code>
-          </details>
-        </SetupStep>
-        <SetupStep number={2} title={windows ? "Use your interactive Windows desktop" : "Grant macOS permissions"}>
-          {windows ? <>
-            <p>Sign in and unlock Windows. Run Zana and Cua Driver in the same account and desktop session, rather than a service or SSH session.</p>
-            <p>Windows needs no macOS privacy switches. Start with an ordinary app; administrator apps and UAC prompts may refuse input.</p>
-          </> : <>
-            <p>Start the daemon below, then open <b>System Settings → Privacy &amp; Security</b>. Enable <b>CuaDriver</b> in both:</p>
-            <div className="cua-setup-permissions"><span>Accessibility</span><span>Screen &amp; System Audio Recording</span></div>
-            <p>If the app is missing, add the selected CuaDriver.app with the + button. On older macOS versions, look for Screen Recording.</p>
-            {appPath ? <code>{appPath}</code> : null}
-            <p>Approve the macOS prompts, then restart the daemon to apply the permissions.</p>
-          </>}
-        </SetupStep>
-        <SetupStep number={3} title="Start and check">
-          <p>Click <b>Start</b>, or <b>Restart</b> after changing the driver or permissions. <b>Refresh</b> should show Ready.</p>
-          <p>Open an app and ask an agent to inspect its window to check the first capture.</p>
-        </SetupStep>
-      </ol>
-      <footer className="cua-setup-footer">
-        <a href="https://cua.ai/docs/cua-driver/quickstart">Setup documentation</a>
-        <a href="https://cua.ai/docs/cua-driver/concepts/platform-support">Platform requirements</a>
-        {setup ? <a href={setup.releaseUrl}>Release &amp; license</a> : null}
-      </footer>
+      </>;
+      break;
+  }
+
+  return (
+    <section className="cua-setup" aria-labelledby={titleId}>
+      <h2 id={titleId} tabIndex={-1} ref={heading}>{SETUP_TITLES[step]}</h2>
+      {content}
+      {action.error ? <p role="alert">{action.error}</p> : null}
+      {action.message ? <p role="status">{action.message}</p> : null}
     </section>
   );
+}
+
+function selectedDriverSource({ status, setup, settings }: Overview) {
+  if (!status.binary) return null;
+  const source = settings.driverSource ?? setup?.source ?? "automatic";
+  const bundledPath = setup?.includedPath;
+  if (source === "included" || status.binary === bundledPath || (
+    status.macAppPath && bundledPath?.startsWith(status.macAppPath + "/Contents/MacOS/")
+  )) {
+    return "Included with plugin";
+  }
+  if (source === "custom" || settings.binaryPath?.trim()) return "Configured path";
+  return "Detected installation";
+}
+
+function DriverDetails({ data, action }: { data: Overview; action: ReturnType<typeof useAction> }) {
+  const { status, activity, settings, setup } = data;
+  const windows = (status.platform ?? setup?.platform) === "win32";
+  const source = selectedDriverSource(data);
+  const button = (method: string, label: string, args?: unknown) => (
+    <button type="button" className="btn" disabled={action.busy !== null} onClick={() => void action.run(method, args)}>
+      {action.busy === method ? "…" : label}
+    </button>
+  );
+
+  return <details className="cua-driver-details" open>
+    <summary>Driver details</summary>
+    <div className="cua-driver-details-content">
+      <div className="cua-driver-overview">
+        <div className="cua-driver-selection">
+          <div style={row}>
+            <Dot color={STATE_COLORS[status.state]} />
+            <strong data-testid="cua-state">{status.label}</strong>
+          </div>
+          {source ? (
+            <>
+              <span style={muted}>Selected driver · {source}{status.version ? " · v" + status.version : ""}</span>
+              <code>{status.macAppPath ?? status.binary}</code>
+            </>
+          ) : (
+            <span style={muted}>The selected Cua Driver is unavailable.</span>
+          )}
+        </div>
+        {status.binary ? (
+          <div style={row}>
+            {status.daemon.running ? <>{button("restart", "Restart")}{button("stop", "Stop")}</> : button("start", "Start")}
+          </div>
+        ) : null}
+      </div>
+
+      <details className="cua-troubleshooting">
+        <summary>Troubleshooting</summary>
+        <div className="cua-driver-details-content">
+          <div style={row}>{button("refresh", "Refresh status")}</div>
+
+          <section style={card}>
+            <strong>Installation</strong>
+            {setup?.includedReady ? (
+              <span style={muted}>Included driver ready · v{setup.includedVersion}</span>
+            ) : setup?.includedAvailable ? (
+              <div style={row}>{button("prepareIncluded", "Prepare included copy")}</div>
+            ) : null}
+            <span style={muted}>Choose a driver source in Configuration. Restart a running driver after changing the source or path.</span>
+            <details>
+              <summary>Install Cua Driver yourself</summary>
+              <p style={muted}>Run in {windows ? "PowerShell" : "Terminal"}, then select the installation in Configuration.</p>
+              <code>{windows ? WINDOWS_INSTALL_COMMAND : INSTALL_COMMAND}</code>
+            </details>
+          </section>
+
+          {status.binary ? <>
+            <section style={card}>
+              <strong>Daemon</strong>
+              <span style={muted}>
+                {status.daemon.running ? <>Running (pid {status.daemon.pid ?? "unknown"}, {status.daemon.permissionMode ?? "unknown"} mode)</> : "Stopped"}{" "}
+                · plugin mode: {settings.permissionMode}
+              </span>
+            </section>
+
+            {!windows ? <section style={card}>
+              <strong>macOS permissions</strong>
+              <Permission label="Accessibility" value={status.permissions.accessibility} />
+              <Permission label="Screen & System Audio Recording" value={status.permissions.screenRecording} />
+              <Permission
+                label="Screen"
+                value={status.screenLocked === null ? null : !status.screenLocked}
+                words={["unlocked", "locked, unlock it to let agents work"]}
+              />
+            </section> : <section style={card}>
+              <strong>Windows desktop</strong>
+              <span style={muted}>Keep this desktop signed in and unlocked. Zana and Cua Driver must run in the same user session.</span>
+            </section>}
+
+            <section style={card}>
+              <strong>Desktop lease</strong>
+              {status.lease ? (
+                <div style={row}>
+                  <span>
+                    In use by <b>{status.lease.title}</b> since {ago(status.lease.acquiredAt)}, last action{" "}
+                    {ago(status.lease.lastUsedAt)}
+                  </span>
+                  {button("release", "Release")}
+                </div>
+              ) : (
+                <span style={muted}>Free. The next thread that acts on an app takes it.</span>
+              )}
+            </section>
+
+            <section style={card}>
+              <strong>Telemetry</strong>
+              <div style={row}>
+                <span style={muted}>
+                  Cua Driver's own product telemetry is{" "}
+                  {status.telemetry === null ? "unknown" : status.telemetry ? "enabled" : "disabled"}.
+                </span>
+                {status.telemetry === null
+                  ? null
+                  : button("telemetry", status.telemetry ? "Disable" : "Enable", { enabled: !status.telemetry })}
+              </div>
+            </section>
+          </> : null}
+
+          <section style={card}>
+            <strong>Recent agent calls</strong>
+            <ActivityList rows={activity} showThread />
+          </section>
+          <footer className="cua-setup-footer">
+            <a href="https://cua.ai/docs/cua-driver/quickstart">Driver setup documentation</a>
+            <a href="https://cua.ai/docs/cua-driver/concepts/platform-support">Platform requirements</a>
+            {setup ? <a href={setup.releaseUrl}>Release &amp; license</a> : null}
+          </footer>
+        </div>
+      </details>
+    </div>
+  </details>;
 }
 
 function DesktopSettings() {
   const { data, error, reload, rpc } = useOverview();
   const action = useAction(rpc, reload);
-  if (error) return <div style={{ padding: 24 }}>Could not load Computer Use status: {error}</div>;
-  if (!data) return <div style={{ padding: 24, ...muted }}>Loading…</div>;
-  const { status, activity, settings, setup } = data;
-  const button = (method: string, label: string, args?: unknown, primary = false) => (
-    <button
-      type="button"
-      className={primary ? "btn primary" : "btn"}
-      disabled={action.busy !== null}
-      onClick={() => action.run(method, args)}
-    >
-      {action.busy === method ? "…" : label}
-    </button>
-  );
+  if (error) return <div style={card}>
+    <p role="alert">Could not load Computer Use status. {error}</p>
+    <div style={row}><button type="button" className="btn" onClick={() => void reload()}>Try again</button></div>
+  </div>;
+  if (!data) return <div role="status" style={{ padding: 24, ...muted }}>Loading Computer Use…</div>;
+
   return (
     <div style={{ display: "grid", gap: 16, alignContent: "start" }}>
-      <SetupGuide setup={setup} status={status} busy={action.busy === "prepareIncluded"} prepare={() => action.run("prepareIncluded")} />
-      {action.message ? <pre role="status" style={{ ...card, whiteSpace: "pre-wrap", margin: 0 }}>{action.message}</pre> : null}
-      <header style={{ ...row, justifyContent: "space-between" }}>
-        <div style={row}>
-          <Dot color={STATE_COLORS[status.state]} />
-          <h2 style={{ margin: 0 }}>Desktop status</h2>
-          <span data-testid="cua-state">{status.label}</span>
-        </div>
-        {button("refresh", "Refresh")}
-      </header>
-
-      {status.warnings.map((warning) => (
+      <style>{setupStyles}</style>
+      <GuidedSetup data={data} action={action} />
+      {data.status.warnings.map((warning) => (
         <div key={warning} role="alert" style={{ ...card, borderColor: STATE_COLORS.locked }}>
           {warning}
         </div>
       ))}
-
-      {!status.binary ? (
-        <section style={card}>
-          <strong>The selected Cua Driver is not available</strong>
-          <span style={muted}>Set up the included driver above, or select an existing Cua Driver path. A custom path must exist; it never falls back to another installation.</span>
-        </section>
-      ) : (
-        <>
-          <section style={card}>
-            <strong>Daemon</strong>
-            <span style={muted}>
-              {status.version ? `v${status.version} · ` : ""}
-              {status.daemon.running
-                ? `running (pid ${status.daemon.pid}, ${status.daemon.permissionMode} mode)`
-                : "stopped"}{" "}
-              · plugin mode: {settings.permissionMode}
-            </span>
-            <div style={row}>
-              {status.daemon.running ? (
-                <>
-                  {button("restart", "Restart")}
-                  {button("stop", "Stop")}
-                </>
-              ) : (
-                button("start", "Start", undefined, true)
-              )}
-            </div>
-          </section>
-
-          {status.platform !== "win32" ? <section style={card}>
-            <strong>macOS permissions</strong>
-            <Permission label="Accessibility" value={status.permissions.accessibility} />
-            <Permission label="Screen & System Audio Recording" value={status.permissions.screenRecording} />
-            <Permission
-              label="Screen"
-              value={status.screenLocked === null ? null : !status.screenLocked}
-              words={["unlocked", "locked, unlock it to let agents work"]}
-            />
-            {status.state === "permissions-needed" && status.daemon.running ? (
-              <div style={row}>
-                {button("grant", "Open macOS permissions", undefined, true)}
-                <span style={muted}>Then switch CuaDriver on in System Settings.</span>
-              </div>
-            ) : null}
-          </section> : <section style={card}>
-            <strong>Windows desktop</strong>
-            <span style={muted}>Keep this desktop signed in and unlocked. Zana and Cua Driver must run in the same user session.</span>
-          </section>}
-
-          <section style={card}>
-            <strong>Desktop lease</strong>
-            {status.lease ? (
-              <div style={row}>
-                <span>
-                  In use by <b>{status.lease.title}</b> since {ago(status.lease.acquiredAt)}, last action{" "}
-                  {ago(status.lease.lastUsedAt)}
-                </span>
-                {button("release", "Release")}
-              </div>
-            ) : (
-              <span style={muted}>Free. The next thread that acts on an app takes it.</span>
-            )}
-          </section>
-
-          <section style={card}>
-            <strong>Telemetry</strong>
-            <div style={row}>
-              <span style={muted}>
-                Cua Driver's own product telemetry is{" "}
-                {status.telemetry === null ? "unknown" : status.telemetry ? "enabled" : "disabled"}.
-              </span>
-              {status.telemetry === null
-                ? null
-                : button("telemetry", status.telemetry ? "Disable" : "Enable", { enabled: !status.telemetry })}
-            </div>
-          </section>
-        </>
-      )}
-
-      <section style={card}>
-        <strong>Recent agent calls</strong>
-        <ActivityList rows={activity} showThread />
-      </section>
+      <DriverDetails data={data} action={action} />
     </div>
   );
 }

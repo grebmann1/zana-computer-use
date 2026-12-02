@@ -1,15 +1,16 @@
 # Live verification: Computer Use
 
-Use the running ZCC instance. Keep `ZCC_SERVER_URL` and `ZCC_DATA_DIR`
-pointed at the same instance (normally port 8780; dev uses 8781 and ~/.zcc-dev).
+Use the intended running ZCC instance. Set `ZCC_SERVER_URL` and
+`ZCC_DATA_DIR` to match that instance. Development often uses port 8781
+with a separate data directory.
 Do not change session credentials or edit installed-plugin records.
 
 1. Run `zcc status --json`, then `zcc plugin install .` from this directory.
 2. After edits run `zcc plugin dev --once`. It rebuilds the UI and reloads;
    a build or unhealthy reload must return a nonzero exit. Use
    `zcc plugin logs cua-driver-d68f -n 50` to diagnose backend failures.
-3. Open **Plugins → Computer Use → Configuration** using the available computer-use tool. Verify all settings and desktop controls render within the plugin's configuration page, and that there is no **Computer Use** entry in ZCC's sidebar menu.
-4. Exercise the primary action and verify the result. Check any loading, empty, and failure states the feature exposes.
+3. Open **Plugins → Installed plugins → Computer Use → Settings**. Verify the guided setup appears in **Plugin settings** and the driver source and path appear in **Configuration**.
+4. On the test desktop, click **Set up Computer Use**. On macOS, open System Settings through each missing permission, grant it to the selected app, and use **Check permissions**. On Windows, confirm **Try in a chat** appears after startup. Click **Try in a chat**, then review and send the draft. Confirm the agent opens Calculator, enters 47 × 23, and reports the displayed result of 1,081. Use an isolated desktop to exercise a fresh installation or missing grants.
 5. Make a visible source edit, run `zcc plugin dev --once`, and observe the already-open panel update without restarting ZCC. Verify saved data survives the reload.
 
 Use only test data you create. Keep a user's requested plugin installed; remove

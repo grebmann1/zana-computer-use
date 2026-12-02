@@ -33,6 +33,10 @@ export interface Permissions {
   screenRecording: boolean | null;
 }
 
+export type MacPermission = keyof Permissions;
+
+export class DriverStartTimeoutError extends Error {}
+
 export interface CallResult {
   ok: boolean;
   exitCode: number;
@@ -54,6 +58,7 @@ export interface ServeOptions {
 /** Everything the plugin needs from the installed Cua Driver. */
 export interface DriverApi {
   binary(): string | null;
+  macAppPath(binary: string): string | null;
   version(): Promise<string | null>;
   daemon(): Promise<DaemonStatus>;
   permissions(): Promise<Permissions>;
@@ -66,6 +71,7 @@ export interface DriverApi {
   start(options: ServeOptions): Promise<void>;
   stop(): Promise<void>;
   grant(): Promise<string>;
+  openPermission(permission: MacPermission): Promise<void>;
 }
 
 export const defaultExec: Exec = (file, args, options = {}) =>
@@ -243,7 +249,7 @@ export class CuaDriver implements DriverApi {
     const binary = this.binary();
     if (!binary) throw new Error("Select a Cua Driver installation first.");
     if (platform === "darwin") {
-      const app = this.macApp(binary);
+      const app = this.macAppPath(binary);
       if (!app) throw new Error("On macOS, select CuaDriver.app or its Contents/MacOS/cua-driver executable so permissions belong to the selected app.");
       // Launch the exact selected app through LaunchServices, preserving its TCC identity.
       const result = await this.exec("/usr/bin/open", ["-n", "-g", "-a", app, "--args", ...serve], { timeoutMs: 15_000 });
@@ -257,7 +263,7 @@ export class CuaDriver implements DriverApi {
       if ((await this.daemon()).running) return;
       await new Promise((r) => setTimeout(r, 500));
     }
-    throw new Error("CuaDriver did not start within 10 seconds");
+    throw new DriverStartTimeoutError("CuaDriver did not start within 10 seconds");
   }
 
   async stop() {
@@ -265,20 +271,29 @@ export class CuaDriver implements DriverApi {
     if (result.exitCode !== 0) throw new Error(result.stderr || result.stdout || "Could not stop the daemon.");
   }
 
-  private macApp(binary: string): string | null {
+  macAppPath(binary: string): string | null {
     let resolved = binary;
     try { resolved = (this.environment.resolvePath ?? realpathSync)(binary); } catch { /* Report a non-app path below. */ }
     return /^(.*\.app)\/Contents\/MacOS\/[^/]+$/.exec(resolved)?.[1] ?? null;
+  }
+
+  async openPermission(permission: MacPermission): Promise<void> {
+    if ((this.environment.platform ?? process.platform) !== "darwin") {
+      throw new Error("These privacy settings are only available on macOS.");
+    }
+    const pane = permission === "accessibility" ? "Privacy_Accessibility" : "Privacy_ScreenCapture";
+    const result = await this.exec("/usr/bin/open", [`x-apple.systempreferences:com.apple.preference.security?${pane}`], { timeoutMs: 10_000 });
+    if (result.exitCode !== 0) throw new Error(result.stderr || "Could not open System Settings.");
   }
 
   async grant() {
     if ((this.environment.platform ?? process.platform) !== "darwin") return "Windows does not need macOS Accessibility or Screen Recording grants. Use an unlocked interactive desktop with Zana and Cua Driver running as the same user.";
     // Upstream `permissions grant` always targets /Applications/CuaDriver.app.
     // A private/custom copy must be granted through its own first-launch gate and System Settings.
-    const app = this.binary() ? this.macApp(this.binary()!) : null;
+    const binary = this.binary();
+    const app = binary ? this.macAppPath(binary) : null;
     if (app !== "/Applications/CuaDriver.app") {
-      const result = await this.exec("/usr/bin/open", ["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"], { timeoutMs: 10_000 });
-      if (result.exitCode !== 0) throw new Error(result.stderr || "Could not open System Settings.");
+      await this.openPermission("accessibility");
       return `Enable Accessibility for ${app ?? "the selected CuaDriver.app"}, then enable Screen & System Audio Recording for the same app. Use the + button to add it if needed. Restart the daemon after granting both.`;
     }
     const result = await this.run(["permissions", "grant"], 120_000);

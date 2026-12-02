@@ -50,11 +50,15 @@ function statusText(status: Status): string {
     `lease:          ${status.lease ? `${status.lease.title} (${status.lease.threadId})` : "free"}`,
   ];
   for (const warning of status.warnings) lines.push(`warning:        ${warning}`);
-  if (!status.binary) lines.push("setup:          Plugins → Computer Use → Configuration; prepare the included driver or choose an existing path");
+  if (!status.binary) lines.push("setup:          Plugins → Computer Use → Settings; use the included driver or choose an existing path in Configuration");
   return `${lines.join("\n")}\n`;
 }
 
-export function createPlugin(makeDriver?: (binaryPath: () => string | undefined) => DriverApi, bundled = new BundledDriver(fileURLToPath(new URL(".", import.meta.url)))) {
+export function createPlugin(
+  makeDriver?: (binaryPath: () => string | undefined) => DriverApi,
+  bundled = new BundledDriver(fileURLToPath(new URL(".", import.meta.url))),
+  platform = process.platform,
+) {
   return async function plugin(zcc: ZccPluginApi) {
     const settingsHandle = zcc.settings.define({
       driverSource: {
@@ -102,11 +106,24 @@ export function createPlugin(makeDriver?: (binaryPath: () => string | undefined)
       source: () => settings.driverSource ?? "automatic",
       includedPath: () => { const info = bundled.info("included"); return info.includedReady ? info.includedPath : null; },
     });
+    const pluginStatus = zcc.status as typeof zcc.status & { configured?(): void };
+    let needsSetup: boolean | undefined;
+    const updateConfigurationStatus = () => {
+      const unavailable = driver.binary() === null;
+      if (unavailable === needsSetup) return;
+      if (unavailable) pluginStatus.needsConfiguration("Open Plugin settings for Computer Use to use the included driver or choose an existing path.");
+      else if (needsSetup) pluginStatus.configured?.();
+      needsSetup = unavailable;
+    };
     const controller = new Controller({
       driver,
+      platform,
       settings: () => settings,
       screenshotDir: join(tmpdir(), "zcc-cua-driver"),
-      publish: (event, payload) => zcc.realtime.publish(`cua.${event}`, payload),
+      publish: (event, payload) => {
+        if (event === "status") updateConfigurationStatus();
+        zcc.realtime.publish(`cua.${event}`, payload);
+      },
       warn: (message) => zcc.log.warn(message),
       threadTitle: async (threadId) => {
         const thread = await zcc.sdk.threads.get({ threadId });
@@ -128,7 +145,7 @@ export function createPlugin(makeDriver?: (binaryPath: () => string | undefined)
       void controller.refreshStatus();
     });
 
-    if (!driver.binary()) zcc.status.needsConfiguration("Set up Cua Driver in Plugins → Computer Use → Configuration: use the included driver or choose an existing path.");
+    updateConfigurationStatus();
 
     zcc.background.service("status-poll", () => {
       const refresh = () => controller.refreshStatus().catch((error) => zcc.log.warn(`status refresh failed: ${error.message}`));
@@ -223,7 +240,37 @@ export function createPlugin(makeDriver?: (binaryPath: () => string | undefined)
     zcc.rpc.method("prepareIncluded", async () => {
       const path = await bundled.prepare();
       await controller.refreshStatus();
-      return { output: `Included Cua Driver is ready at ${path}. Select Included with plugin above, then Start (or Restart) the daemon.` };
+      return { output: `Included Cua Driver is ready at ${path}. To select it explicitly, choose Included with plugin in Configuration.` };
+    });
+    const setUpDriver = async () => {
+      if (platform !== "darwin" && platform !== "win32") throw new Error("Computer Use setup supports macOS and Windows.");
+      if (!driver.binary()) {
+        const source = settings.driverSource ?? "automatic";
+        if (source === "custom" || (source === "automatic" && settings.binaryPath)) {
+          throw new Error("The configured Cua Driver path is unavailable. Choose a valid driver in Configuration.");
+        }
+        await bundled.prepare();
+      }
+      return controller.startForSetup();
+    };
+    let lifecycle: Promise<unknown> = Promise.resolve();
+    let queuedSetup: Promise<Status> | null = null;
+    const runLifecycle = (command: "setup" | "start" | "stop" | "restart") => {
+      // Share adjacent setup requests. An intervening start, stop or restart keeps its place in the queue.
+      if (command === "setup" && queuedSetup) return queuedSetup;
+      const operation: Promise<Status> = lifecycle
+        .then(() => command === "setup" ? setUpDriver() : controller[command]())
+        .finally(() => { if (queuedSetup === operation) queuedSetup = null; });
+      lifecycle = operation.catch(() => undefined);
+      queuedSetup = command === "setup" ? operation : null;
+      return operation;
+    };
+    zcc.rpc.method("setup", () => runLifecycle("setup"));
+    zcc.rpc.method("checkPermissions", () => controller.refreshStatus());
+    zcc.rpc.method("openPermission", (args) => {
+      const permission = (args as { permission?: unknown } | undefined)?.permission;
+      if (permission !== "accessibility" && permission !== "screenRecording") throw new Error("Select a macOS permission to open.");
+      return controller.openPermission(permission);
     });
     zcc.rpc.method("refresh", () => controller.refreshStatus());
     zcc.rpc.method("thread", (args) => controller.threadState(threadArg(args)));
@@ -233,9 +280,9 @@ export function createPlugin(makeDriver?: (binaryPath: () => string | undefined)
       const threadId = (args as { threadId?: unknown } | undefined)?.threadId;
       return { released: await controller.releaseLease("Released by the user", typeof threadId === "string" && threadId ? threadId : undefined) };
     });
-    zcc.rpc.method("start", () => controller.start());
-    zcc.rpc.method("stop", () => controller.stop());
-    zcc.rpc.method("restart", () => controller.restart());
+    zcc.rpc.method("start", () => runLifecycle("start"));
+    zcc.rpc.method("stop", () => runLifecycle("stop"));
+    zcc.rpc.method("restart", () => runLifecycle("restart"));
     zcc.rpc.method("grant", () => controller.grant());
     zcc.rpc.method("telemetry", (args) => controller.setTelemetry((args as { enabled?: unknown } | undefined)?.enabled === true));
 
@@ -273,7 +320,7 @@ export function createPlugin(makeDriver?: (binaryPath: () => string | undefined)
             case "start":
             case "stop":
             case "restart":
-              return { exitCode: 0, stdout: statusText(await controller[command]()) };
+              return { exitCode: 0, stdout: statusText(await runLifecycle(command)) };
             default:
               return { exitCode: 2, stderr: `unknown command: ${command}\n` };
           }

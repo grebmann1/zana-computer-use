@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { CuaDriver, binaryCandidates, normalizeBinaryPath, parseDaemonStatus, parseScreenLocked, parseVersion, type Exec } from "./driver.ts";
+import { CuaDriver, DriverStartTimeoutError, binaryCandidates, normalizeBinaryPath, parseDaemonStatus, parseScreenLocked, parseVersion, type Exec } from "./driver.ts";
 
 const RUNNING = `Cua Driver daemon is running
   socket: /Users/me/Library/Caches/cua-driver/cua-driver.sock
@@ -73,6 +73,53 @@ describe("CuaDriver", () => {
     const driver = new CuaDriver(() => "/bin/cua", exec, () => true, { platform: "darwin" });
     expect(await driver.permissions()).toEqual({ accessibility: true, screenRecording: false });
     expect(await driver.telemetry()).toBe(false);
+  });
+
+  it("can see the running daemon before macOS grants can be attributed", async () => {
+    const { exec } = recordingExec((_file, args) => ({
+      stdout: args[0] === "status" ? RUNNING : '{"daemon_running":true,"status":"unknown"}',
+    }));
+    const driver = new CuaDriver(() => "/Custom/CuaDriver.app", exec, () => true, { platform: "darwin" });
+    await driver.start({ permissionMode: "standard" });
+    expect(await driver.permissions()).toEqual({ accessibility: null, screenRecording: null });
+  });
+
+  it("distinguishes an unreachable daemon after successful launch from launch failure", async () => {
+    const { exec, runs } = recordingExec(() => ({}));
+    const driver = new CuaDriver(() => "/Custom/CuaDriver.app", exec, () => true, { platform: "darwin" });
+    vi.useFakeTimers();
+    try {
+      const failure = expect(driver.start({ permissionMode: "standard" })).rejects.toBeInstanceOf(DriverStartTimeoutError);
+      await vi.runAllTimersAsync();
+      await failure;
+      expect(runs.filter((run) => run.file === "/usr/bin/open")).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("opens the exact privacy panes and resolves the bundle used for grants", async () => {
+    const { exec, runs } = recordingExec(() => ({}));
+    const link = "/home/me/.local/bin/cua-driver";
+    const driver = new CuaDriver(() => link, exec, () => true, {
+      platform: "darwin", resolvePath: () => "/Private/CuaDriver.app/Contents/MacOS/cua-driver",
+    });
+    expect(driver.macAppPath(link)).toBe("/Private/CuaDriver.app");
+    await driver.openPermission("accessibility");
+    await driver.openPermission("screenRecording");
+    expect(runs).toEqual([
+      { file: "/usr/bin/open", args: ["x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"] },
+      { file: "/usr/bin/open", args: ["x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"] },
+    ]);
+  });
+
+  it("reports an OS error and never opens macOS settings on Windows", async () => {
+    const { exec, runs } = recordingExec(() => ({ exitCode: 1, stderr: "Could not open privacy pane" }));
+    const mac = new CuaDriver(() => "/Custom/CuaDriver.app", exec, () => true, { platform: "darwin" });
+    const windows = new CuaDriver(() => "C:\\Cua\\cua-driver.exe", exec, () => true, { platform: "win32" });
+    await expect(mac.openPermission("accessibility")).rejects.toThrow("Could not open privacy pane");
+    await expect(windows.openPermission("accessibility")).rejects.toThrow("only available on macOS");
+    expect(runs).toHaveLength(1);
   });
 
   it("starts the daemon through LaunchServices and never in unrestricted mode", async () => {

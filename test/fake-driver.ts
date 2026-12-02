@@ -1,5 +1,5 @@
 import { writeFileSync } from "node:fs";
-import type { CallOptions, CallResult, DaemonStatus, DriverApi, Permissions, ServeOptions, ToolSchema } from "../src/driver.ts";
+import type { CallOptions, CallResult, DaemonStatus, DriverApi, MacPermission, Permissions, ServeOptions, ToolSchema } from "../src/driver.ts";
 
 const withSession = (name: string): ToolSchema => ({
   name,
@@ -35,6 +35,7 @@ export class FakeDriver implements DriverApi {
   calls: Array<{ tool: string; args: Record<string, unknown>; options: CallOptions }> = [];
   starts: ServeOptions[] = [];
   stops = 0;
+  openedPermissions: MacPermission[] = [];
   /** Like the CLI, writes the response image to `--screenshot-out-file` when one is given. */
   respond: (tool: string, args: Record<string, unknown>, options: CallOptions) => CallResult | Promise<CallResult> = (tool, _args, options) => {
     if (options.screenshotOutFile) writeFileSync(options.screenshotOutFile, "png-bytes");
@@ -43,6 +44,9 @@ export class FakeDriver implements DriverApi {
 
   binary() {
     return this.installed ? "/fake/cua-driver" : null;
+  }
+  macAppPath() {
+    return "/fake/CuaDriver.app";
   }
   async version() {
     return "0.33.3";
@@ -80,6 +84,9 @@ export class FakeDriver implements DriverApi {
   }
   async grant() {
     return "requested";
+  }
+  async openPermission(permission: MacPermission) {
+    this.openedPermissions.push(permission);
   }
   toolCalls(name: string) {
     return this.calls.filter((call) => call.tool === name);

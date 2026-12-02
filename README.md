@@ -1,6 +1,6 @@
 # Computer Use for Zana
 
-Lets ZCC agents see and operate native macOS and Windows apps through [Cua Driver](https://cua.ai/docs/cua-driver). The plugin includes Cua Driver **0.33.4** for Apple Silicon / Intel Macs and Windows x64 / ARM64. Users can prepare this copy offline or choose their existing installation. It does not replace or upgrade an existing installation.
+Lets ZCC agents see and operate native macOS and Windows apps through Cua Driver. The plugin includes Cua Driver **0.33.4** for Apple Silicon and Intel Macs and Windows x64 and ARM64. Setup can use the bundled driver offline or start an existing installation. [Cua Driver](https://cua.ai/docs/cua-driver)
 
 ## Install
 
@@ -26,18 +26,18 @@ The Git package includes compiled server and UI files plus all three driver arch
 | Skill `cua-driver` | Teaches the observe → act once → verify loop. Includes the upstream WORKFLOW and MACOS references (MIT). |
 | Desktop lease | Lets one thread at a time control the desktop. A second thread gets `desktop_busy`. The lease is released when the holder's turn ends, fails, or is archived, after the idle timeout, or from the UI or CLI. |
 | Approvals | Before foreground input, whole-desktop capture or input, clipboard use, local file paths, force-quit, config changes, installs, replays or page scripts, the thread asks **Allow once**, **Allow for this thread** or **Deny**. One prompt lists every reason an action needs. A path grant covers only those exact paths. |
-| Plugin **Configuration** section, status chip, thread **Desktop** tab | The plugin's configuration section contains all settings, daemon and permission controls, the desktop lease, telemetry, and recent calls. The status chip offers quick daemon and lease actions, and the thread tab shows its latest screenshot and calls. No sidebar menu entry is added. |
+| **Plugin settings**, status chip, thread **Desktop** tab | Plugin settings guides desktop setup and shows driver controls, the desktop lease, telemetry, and recent calls. The status chip offers quick driver and lease actions. The thread tab shows the latest screenshot and calls. |
 | `zcc cua-driver status \| activity \| release \| start \| stop \| restart [--json]` | The same controls from a terminal. |
 
 ## Setup
 
-Open **Plugins → Computer Use → Configuration**. Choose **Included with plugin**, click **Set up included driver**, and follow the macOS or Windows guide there. Alternatively choose **Custom path** and enter your installed CuaDriver.app or cua-driver.exe. Restart the daemon after changing the source.
+Open **Plugins → Installed plugins → Computer Use → Settings**, then click **Set up Computer Use** in **Plugin settings**. With **Automatic** selected, Zana starts a detected driver or prepares and starts the included copy. On macOS, follow the links to grant Accessibility and Screen Recording in System Settings, then check permissions in Zana. Click **Try in a chat** to review the test prompt. Send it to have your agent open Calculator, calculate 47 × 23, and read the result.
 
-See the [setup guide](docs/setup.md) for permissions, path examples and troubleshooting. Setup applies to the computer running Zana; opening Zana remotely does not grant access to a different computer's desktop.
+Setup applies to the computer running Zana. For custom paths, permission details, and troubleshooting, see the [setup guide](docs/setup.md).
 
 ## Settings
 
-Open **Plugins → Computer Use → Configuration** for all settings and controls.
+Use the **Configuration** tab to change driver selection and preferences. Use **Plugin settings** for setup and runtime controls.
 
 | Setting | Default | Notes |
 | --- | --- | --- |

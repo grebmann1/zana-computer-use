@@ -1,6 +1,7 @@
 import { createFakePluginHost } from "@zana-ai/zcc-plugin-sdk/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { APPROVAL_TIMEOUT_MS } from "./src/controller.ts";
+import { DriverStartTimeoutError } from "./src/driver.ts";
 import { APPROVAL_RENDERER_ID, createPlugin } from "./server.ts";
 import { FakeDriver } from "./test/fake-driver.ts";
 import { BundledDriver } from "./src/bundled.ts";
@@ -22,9 +23,11 @@ afterEach(async () => {
   active = null;
 });
 
-async function load(driver = new FakeDriver(), bundled?: BundledDriver) {
+async function load(driver = new FakeDriver(), bundled?: BundledDriver, platform: NodeJS.Platform = "darwin") {
   const { zcc, harness } = createFakePluginHost({ pluginId: "cua-driver-test" });
   const host = harness as unknown as Harness;
+  const configured = vi.fn();
+  Object.assign(zcc.status, { configured });
   host.sdk.stub("threads.get", (({ threadId }: { threadId: string }) => ({ title: `Thread ${threadId}` })) as never);
   const requests: Array<{ threadId: string; rendererId: string; payload: Record<string, unknown> }> = [];
   const ui = zcc.ui as unknown as { requestInput: (request: never) => Promise<unknown> };
@@ -33,16 +36,195 @@ async function load(driver = new FakeDriver(), bundled?: BundledDriver) {
     requests.push(request);
     return requestInput(request);
   };
-  await createPlugin(() => driver, bundled)(zcc);
+  await createPlugin(() => driver, bundled, platform)(zcc);
   active = host;
   const call = async (threadId: string, tool: string, args?: Record<string, unknown>) => {
     const result = (await host.callAgentTool("cua_driver", { tool, arguments: args }, { threadId })) as ToolResult;
     return { ...result, body: JSON.parse(result.content[0]!.text!) as Record<string, any> };
   };
-  return { host, driver, requests, call };
+  return { host, driver, requests, call, configured };
 }
 
 describe("Cua Driver plugin", () => {
+  it("sets up a resolved driver without unpacking or restarting it", async () => {
+    const driver = new FakeDriver();
+    driver.daemonState = { running: false, pid: null, permissionMode: null };
+    const bundled = new BundledDriver("/fake-plugin");
+    const prepare = vi.spyOn(bundled, "prepare");
+    const { host, configured } = await load(driver, bundled);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await host.callRpc("setup")).toMatchObject({ state: "ready", macAppPath: "/fake/CuaDriver.app" });
+    }
+    expect(prepare).not.toHaveBeenCalled();
+    expect(driver.starts).toHaveLength(1);
+    expect(driver.stops).toBe(0);
+    expect(configured).not.toHaveBeenCalled();
+  });
+
+  it.each(["Automatic", "Included with plugin"])("prepares and starts the included driver once for concurrent %s setup", async (driverSource) => {
+    const driver = new FakeDriver();
+    driver.installed = false;
+    driver.daemonState = { running: false, pid: null, permissionMode: null };
+    const bundled = new BundledDriver("/fake-plugin");
+    const prepare = vi.spyOn(bundled, "prepare").mockImplementation(async () => {
+      driver.installed = true;
+      return "/fake/cua-driver";
+    });
+    const { host, configured } = await load(driver, bundled);
+    expect(host.needsConfiguration).toContain("Open Plugin settings");
+    host.setSettings({ driverSource });
+    const results = await Promise.all([host.callRpc("setup"), host.callRpc("setup")]);
+    expect(results).toEqual([expect.objectContaining({ state: "ready" }), expect.objectContaining({ state: "ready" })]);
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(driver.starts).toHaveLength(1);
+    expect(configured).toHaveBeenCalledOnce();
+    expect(await host.callRpc("status")).toMatchObject({ settings: { driverSource: driverSource === "Automatic" ? "automatic" : "included" } });
+  });
+
+  it("orders CLI stop between setup requests that arrive during unpacking", async () => {
+    const driver = new FakeDriver();
+    driver.installed = false;
+    driver.daemonState = { running: false, pid: null, permissionMode: null };
+    const bundled = new BundledDriver("/fake-plugin");
+    let finishUnpacking!: () => void;
+    const unpacking = new Promise<void>((resolve) => { finishUnpacking = resolve; });
+    const prepare = vi.spyOn(bundled, "prepare").mockImplementation(async () => {
+      await unpacking;
+      driver.installed = true;
+      return "/fake/cua-driver";
+    });
+    const { host } = await load(driver, bundled);
+    const firstSetup = host.callRpc("setup");
+    await vi.waitFor(() => expect(prepare).toHaveBeenCalledOnce());
+    const stop = host.runCli(["stop"]);
+    const secondSetup = host.callRpc("setup");
+    await expect(host.callRpc("checkPermissions")).resolves.toMatchObject({ state: "not-installed" });
+    expect(driver.stops).toBe(0);
+    finishUnpacking();
+    await expect(firstSetup).resolves.toMatchObject({ state: "ready" });
+    expect(await stop).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("stopped") });
+    await expect(secondSetup).resolves.toMatchObject({ state: "ready" });
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(driver.starts).toHaveLength(2);
+    expect(driver.stops).toBe(1);
+  });
+
+  it("allows setup to retry after a preparation error", async () => {
+    const driver = new FakeDriver();
+    driver.installed = false;
+    driver.daemonState = { running: false, pid: null, permissionMode: null };
+    const bundled = new BundledDriver("/fake-plugin");
+    vi.spyOn(bundled, "prepare").mockRejectedValueOnce(new Error("Archive checksum failed")).mockImplementation(async () => {
+      driver.installed = true;
+      return "/fake/cua-driver";
+    });
+    const { host } = await load(driver, bundled);
+    await expect(host.callRpc("setup")).rejects.toThrow("Archive checksum failed");
+    expect(driver.starts).toHaveLength(0);
+    await expect(host.callRpc("setup")).resolves.toMatchObject({ state: "ready" });
+    expect(driver.starts).toHaveLength(1);
+  });
+
+  it.each([
+    { driverSource: "Custom path" },
+    { driverSource: "Automatic", binaryPath: "/missing/CuaDriver.app" },
+  ])("preserves an unavailable explicit driver selection", async (settings) => {
+    const driver = new FakeDriver();
+    driver.installed = false;
+    const bundled = new BundledDriver("/fake-plugin");
+    const prepare = vi.spyOn(bundled, "prepare");
+    const { host } = await load(driver, bundled);
+    host.setSettings(settings);
+    await expect(host.callRpc("setup")).rejects.toThrow("configured Cua Driver path is unavailable");
+    expect(prepare).not.toHaveBeenCalled();
+    expect(driver.starts).toHaveLength(0);
+  });
+
+  it("keeps an incompatible running daemon untouched and preserves the mode refusal", async () => {
+    const driver = new FakeDriver();
+    driver.daemonState = { running: true, pid: 1, permissionMode: "unrestricted" };
+    const { host, call } = await load(driver);
+    expect(await host.callRpc("setup")).toMatchObject({ warnings: [expect.stringContaining("Agent calls are refused")] });
+    expect((await call("t1", "list_apps")).body.refusal.code).toBe("daemon_mode_mismatch");
+    expect(driver.starts).toHaveLength(0);
+    expect(driver.stops).toBe(0);
+  });
+
+  it("keeps macOS setup usable when LaunchServices accepts launch but the daemon cannot yet be reached", async () => {
+    const driver = new FakeDriver();
+    driver.daemonState = { running: false, pid: null, permissionMode: null };
+    driver.perms = { accessibility: null, screenRecording: null };
+    vi.spyOn(driver, "start").mockRejectedValueOnce(new DriverStartTimeoutError("CuaDriver did not start"));
+    const { host } = await load(driver);
+    const pending = {
+      state: "stopped", label: "Driver start unconfirmed", setupLaunchTimedOut: true,
+      warnings: [expect.stringContaining("could not confirm")],
+      daemon: { running: false }, permissions: { accessibility: null, screenRecording: null },
+    };
+    expect(await host.callRpc("setup")).toMatchObject(pending);
+    expect(await host.callRpc("status")).toMatchObject({ status: pending });
+    expect(await host.callRpc("checkPermissions")).toMatchObject(pending);
+    expect(driver.starts).toHaveLength(0);
+    expect(await host.callRpc("setup")).toMatchObject({ state: "permissions-needed", setupLaunchTimedOut: false, daemon: { running: true } });
+    expect(await host.callRpc("checkPermissions")).toMatchObject({ state: "permissions-needed", setupLaunchTimedOut: false, daemon: { running: true } });
+    driver.perms = { accessibility: true, screenRecording: true };
+    expect(await host.callRpc("checkPermissions")).toMatchObject({ state: "ready" });
+    expect(driver.starts).toHaveLength(1);
+    expect(driver.stops).toBe(0);
+  });
+
+  it("clears the macOS timeout when the daemon becomes reachable or the selected driver changes", async () => {
+    const driver = new FakeDriver();
+    let path = "/fake/cua-driver";
+    vi.spyOn(driver, "binary").mockImplementation(() => path);
+    const stopped = { running: false, pid: null, permissionMode: null };
+    driver.daemonState = stopped;
+    vi.spyOn(driver, "start").mockRejectedValue(new DriverStartTimeoutError("CuaDriver did not start"));
+    const { host } = await load(driver);
+    expect(await host.callRpc("setup")).toMatchObject({ setupLaunchTimedOut: true });
+    driver.daemonState = { running: true, pid: 42, permissionMode: "standard" };
+    expect(await host.callRpc("checkPermissions")).toMatchObject({ state: "ready", setupLaunchTimedOut: false });
+    driver.daemonState = stopped;
+    expect(await host.callRpc("checkPermissions")).toMatchObject({ state: "stopped", setupLaunchTimedOut: false });
+    expect(await host.callRpc("setup")).toMatchObject({ setupLaunchTimedOut: true });
+    path = "/other/cua-driver";
+    expect(await host.callRpc("checkPermissions")).toMatchObject({ state: "stopped", setupLaunchTimedOut: false });
+    path = "/fake/cua-driver";
+    expect(await host.callRpc("checkPermissions")).toMatchObject({ state: "stopped", setupLaunchTimedOut: false });
+  });
+
+  it("opens only an allowlisted permission pane and keeps desktop leases while checking", async () => {
+    const { host, driver, call } = await load();
+    await call("t1", "click");
+    for (const permission of ["accessibility", "screenRecording"] as const) {
+      expect(await host.callRpc("openPermission", { permission })).toMatchObject({
+        output: expect.stringContaining("/fake/CuaDriver.app"), status: { lease: { threadId: "t1" } },
+      });
+    }
+    await expect(host.callRpc("openPermission", { permission: "other" })).rejects.toThrow("Select a macOS permission");
+    expect(driver.openedPermissions).toEqual(["accessibility", "screenRecording"]);
+    expect(await host.callRpc("checkPermissions")).toMatchObject({ state: "busy", lease: { threadId: "t1" } });
+    expect(driver.stops).toBe(0);
+  });
+
+  it.each([
+    { platform: "darwin", error: new Error("LaunchServices failed") },
+    { platform: "win32", error: new DriverStartTimeoutError("CuaDriver did not start") },
+  ] as const)("reports a $platform startup error without inventing permissions state", async ({ platform, error }) => {
+    const driver = new FakeDriver();
+    driver.daemonState = { running: false, pid: null, permissionMode: null };
+    vi.spyOn(driver, "start").mockRejectedValueOnce(error);
+    const { host } = await load(driver, undefined, platform);
+    await expect(host.callRpc("setup")).rejects.toThrow(error.message);
+    expect(await host.callRpc("status")).toMatchObject({ status: { state: "stopped", setupLaunchTimedOut: false } });
+  });
+
+  it("does not try to prepare or start a driver on unsupported platforms", async () => {
+    const { host, driver } = await load(new FakeDriver(), undefined, "linux");
+    await expect(host.callRpc("setup")).rejects.toThrow("supports macOS and Windows");
+    expect(driver.starts).toHaveLength(0);
+  });
+
   it("prepares the included copy without changing the user's selected source", async () => {
     const bundled = new BundledDriver("/fake-plugin");
     const prepare = vi.spyOn(bundled, "prepare").mockResolvedValue("/fake-included/cua-driver");
